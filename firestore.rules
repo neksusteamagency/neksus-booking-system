@@ -1,0 +1,122 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function base(b) { return /databases/$(database)/documents/businesses/$(b); }
+    function roleOf(b) { return get(base(b) + '/members/' + request.auth.uid).data.role; }
+    // member = front-desk access (owner or receptionist). Providers are deliberately excluded and only get the appts rules below.
+    function member(b) { return request.auth != null && exists(base(b) + '/members/' + request.auth.uid) && roleOf(b) in ['owner','receptionist','staff']; }
+    function owner(b) { return member(b) && roleOf(b) == 'owner'; }
+    // Self-service rules come from Settings and are enforced here, not just on screen.
+    function ss(b) { return get(base(b)).data.settings.get('selfService', {}); }
+
+    // Public online booking: pending requests only, strictly validated, and tied to a lock created in the same batch.
+    function publicAppt(b) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['serviceId','staffId','date','start','len','status','notes','guest','lockId','customerUid','packageId','startMs'])
+        && d.startMs is number && d.startMs - request.time.toMillis() >= ss(b).get('minNoticeHours', 2) * 3600000
+        && d.startMs - request.time.toMillis() <= ss(b).get('advanceDays', 60) * 86400000
+        && (!('customerUid' in d) || (request.auth != null && d.customerUid == request.auth.uid))
+        && (!('packageId' in d) || (('customerUid' in d) && get(base(b) + '/clientPackages/' + d.packageId).data.customerUid == d.customerUid))
+        && d.status == 'pending'
+        && d.guest.keys().hasOnly(['name','phone','email'])
+        && d.guest.name is string && d.guest.name.size() > 0 && d.guest.name.size() < 100
+        && d.guest.phone is string && d.guest.phone.size() >= 6 && d.guest.phone.size() < 30
+        && d.guest.email is string && d.guest.email.size() < 120
+        && d.notes is string && d.notes.size() < 200
+        && d.date is string && d.date.size() == 10
+        && d.start is int && d.start >= 0 && d.start < 1440
+        && d.len == get(base(b) + '/services/' + d.serviceId).data.duration
+        && exists(base(b) + '/staff/' + d.staffId)
+        && d.lockId is string && d.lockId.matches(d.staffId + '_' + d.date + '_.*')
+        && existsAfter(base(b) + '/locks/' + d.lockId);
+    }
+    function validWait(b) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['serviceId','staffId','date','name','phone','email','note','status','createdAt','customerUid'])
+        && d.status == 'waiting' && d.name is string && d.name.size() > 0 && d.name.size() < 100
+        && d.phone is string && d.phone.size() >= 6 && d.phone.size() < 30
+        && d.email is string && d.email.size() < 120 && d.note is string && d.note.size() < 200
+        && d.date is string && d.date.size() == 10 && d.staffId is string
+        && (!('customerUid' in d) || (request.auth != null && d.customerUid == request.auth.uid))
+        && exists(base(b) + '/services/' + d.serviceId);
+    }
+    function validLock() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['appt','date','staffId','start'])
+        && d.appt is string && d.date is string && d.date.size() == 10 && d.staffId is string && d.start is int;
+    }
+
+    match /businesses/{b} {
+      allow read: if true;
+      // First sign-up claims an unclaimed business, and must become its owner in the same batch.
+      allow create: if request.auth != null && existsAfter(base(b) + '/members/' + request.auth.uid);
+      allow update: if owner(b);
+
+      match /members/{uid} {
+        allow read: if request.auth != null && (request.auth.uid == uid || owner(b));
+        allow create: if request.auth != null && request.auth.uid == uid && !exists(base(b)) && request.resource.data.role == 'owner';
+        allow write: if owner(b);
+      }
+      match /services/{id} { allow read: if true; allow write: if owner(b); }
+      match /staff/{id}    { allow read: if true; allow write: if owner(b); }
+      match /clients/{id}  { allow read, write: if member(b); }
+      match /packageTypes/{id}   { allow read: if true; allow write: if owner(b); }
+      match /clientPackages/{id} { allow write: if member(b); allow read: if member(b) || (request.auth != null && resource.data.customerUid == request.auth.uid); }
+      match /customers/{uid} {
+        allow delete: if member(b);
+        allow read: if request.auth != null && (request.auth.uid == uid || member(b));
+        allow create, update: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['name','phone','email'])
+          && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() < 100
+          && request.resource.data.phone is string && request.resource.data.phone.size() < 30
+          && request.resource.data.email is string && request.resource.data.email.size() < 120;
+      }
+      match /packageRequests/{id} {
+        allow read: if member(b) || (request.auth != null && resource.data.customerUid == request.auth.uid);
+        allow create: if request.auth != null && request.resource.data.customerUid == request.auth.uid && request.resource.data.status == 'requested'
+          && request.resource.data.keys().hasOnly(['customerUid','typeId','name','price','sessions','serviceIds','status','contact','createdAt'])
+          && exists(base(b) + '/packageTypes/' + request.resource.data.typeId);
+        allow update, delete: if member(b);
+      }
+      match /waitlist/{id} {
+        allow read: if member(b);
+        allow create: if validWait(b);
+        allow update, delete: if member(b);
+      }
+      match /payments/{id} { allow read, create: if member(b); allow update, delete: if owner(b); }
+      match /appts/{id} {
+        allow read: if member(b);
+        allow read: if request.auth != null && resource.data.customerUid == request.auth.uid;
+        allow read: if request.auth != null && resource.data.providerUid == request.auth.uid;
+        // Providers: own appointments only, and only status + notes.
+        allow update: if request.auth != null && resource.data.providerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','notes'])
+          && (request.resource.data.status in ['confirmed','done','noshow'] || request.resource.data.status == resource.data.status);
+        allow update, delete: if member(b);
+        // Customers may only cancel their own pending/confirmed bookings.
+        allow update: if request.auth != null && resource.data.customerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status == 'cancelled' && resource.data.status in ['pending','confirmed']
+          && ss(b).get('allowCancel', true) == true
+          && resource.data.get('startMs', 0) - request.time.toMillis() >= ss(b).get('cancelHours', 24) * 3600000;
+        // Customers may reschedule their own bookings (it goes back to pending for staff to confirm).
+        allow update: if request.auth != null && resource.data.customerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['date','start','startMs','status','lockId'])
+          && request.resource.data.status == 'pending' && resource.data.status in ['pending','confirmed']
+          && ss(b).get('allowReschedule', true) == true
+          && resource.data.get('startMs', 0) - request.time.toMillis() >= ss(b).get('rescheduleHours', 24) * 3600000
+          && request.resource.data.startMs - request.time.toMillis() >= ss(b).get('minNoticeHours', 2) * 3600000
+          && request.resource.data.startMs - request.time.toMillis() <= ss(b).get('advanceDays', 60) * 86400000
+          && request.resource.data.lockId.matches(resource.data.staffId + '_' + request.resource.data.date + '_.*')
+          && existsAfter(base(b) + '/locks/' + request.resource.data.lockId);
+        allow create: if member(b) || publicAppt(b);
+      }
+      match /locks/{id} {
+        allow read: if true;
+        allow write: if member(b);
+        allow create: if validLock();
+        allow delete: if request.auth != null && get(base(b) + '/appts/' + resource.data.appt).data.customerUid == request.auth.uid;
+      }
+    }
+  }
+}
